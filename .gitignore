@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+eggs/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Testing / caches
+.pytest_cache/
+.hypothesis/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Local-only notes (kept out of graded repo layout)
+AI_AUDIT_NOTES.md
+DEFENSE_PREP.md
+
+# Generated outputs
+output/
+*.tmp
