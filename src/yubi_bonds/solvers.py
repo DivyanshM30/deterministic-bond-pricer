@@ -8,10 +8,13 @@ from decimal import Decimal, getcontext, localcontext
 from typing import Literal
 
 from yubi_bonds.calendars import HolidayCalendar
+from yubi_bonds.daycount import year_fraction
 from yubi_bonds.errors import PricingError, SolverError
-from yubi_bonds.models import BondTermSheet, CompoundingConvention
+from yubi_bonds.models import BondTermSheet, CompoundingConvention, CouponFrequency, DayCountConvention
 from yubi_bonds.pricing_ref import (
+    PreparedCashFlow,
     ValuationContext,
+    _period_icma_length,
     build_valuation_context,
     price_and_derivatives_from_context,
 )
@@ -273,4 +276,321 @@ def solve_yield_from_price(
         compounding=compounding,
         tol=tol,
         max_iter=max_iter,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class WorkoutYield:
+    """Yield solved to a specific call or put exercise date."""
+
+    option_type: Literal["call", "put"]
+    exercise_date: date
+    exercise_price: Decimal
+    yield_rate: Decimal | None
+    iterations: int
+    status: str  # "solved" | "at_settlement"
+
+
+@dataclass(frozen=True, slots=True)
+class OptionAnalysisResult:
+    """Yield-to-maturity, yield-to-call, yield-to-put, and yield-to-worst summary."""
+
+    isin: str
+    settlement_date: date
+    yield_to_maturity: Decimal
+    yield_to_call: Decimal | None
+    yield_to_put: Decimal | None
+    yield_to_worst: Decimal
+    worst_date: date
+    call_yields: tuple[WorkoutYield, ...]
+    put_yields: tuple[WorkoutYield, ...]
+
+
+def build_workout_context(
+    vctx: ValuationContext,
+    calendar: HolidayCalendar,
+    workout_date: date,
+    workout_clean_price: Decimal,
+) -> ValuationContext:
+    """Truncate `ValuationContext` to a call/put `workout_date` at `workout_clean_price` per 100 face."""
+    bond = vctx.bond
+    sched = vctx.schedule
+    settle = vctx.settlement_date
+    if workout_date <= settle:
+        raise SolverError(
+            f"Workout date {workout_date} must be strictly after settlement_date {settle}"
+        )
+    if workout_date > bond.maturity_date:
+        raise SolverError(
+            f"Workout date {workout_date} is after maturity_date {bond.maturity_date}"
+        )
+
+    scale = Decimal("100") / bond.face_value
+    outer_ctx = getcontext()
+    flows: list[PreparedCashFlow] = []
+    comp_freq = vctx.compounding_freq
+
+    with localcontext() as lctx:
+        lctx.prec = _SOLVER_PREC
+
+        if bond.coupon_frequency == CouponFrequency.ZERO:
+            t_rem = year_fraction(
+                settle,
+                workout_date,
+                bond.day_count,
+                frequency=bond.coupon_frequency,
+                termination_date=workout_date,
+            )
+            cf_100 = workout_clean_price
+            flows.append(
+                PreparedCashFlow(
+                    payment_date=calendar.adjust(workout_date, bond.business_day_convention),
+                    cash_flow_per_100=outer_ctx.plus(cf_100),
+                    period_time=outer_ctx.plus(Decimal(comp_freq) * t_rem),
+                    time_years=outer_ctx.plus(t_rem),
+                )
+            )
+        else:
+            f_dec = Decimal(comp_freq)
+            active_idx: int | None = None
+            for idx, row in enumerate(sched.periods):
+                if row.accrual_start <= settle < row.accrual_end:
+                    active_idx = idx
+                    break
+            assert active_idx is not None
+
+            cum_periods = Decimal("0")
+            for idx in range(active_idx, len(sched.periods)):
+                row = sched.periods[idx]
+                period_len = _period_icma_length(row, bond)
+
+                if row.unadjusted_end < workout_date:
+                    # Full intermediate period before workout_date
+                    if idx == active_idx:
+                        if settle == row.accrual_start:
+                            rem_frac = Decimal("1")
+                        else:
+                            acc_yf = year_fraction(
+                                row.accrual_start,
+                                settle,
+                                bond.day_count,
+                                frequency=bond.coupon_frequency,
+                                termination_date=bond.maturity_date,
+                                quasi_periods=(
+                                    row.quasi_periods
+                                    if bond.day_count == DayCountConvention.ACT_ACT_ICMA
+                                    else None
+                                ),
+                            )
+                            rem_frac = (row.year_fraction - acc_yf) / row.year_fraction
+                        cum_periods += period_len * max(rem_frac, Decimal("0"))
+                    else:
+                        cum_periods += period_len
+
+                    flows.append(
+                        PreparedCashFlow(
+                            payment_date=row.payment_date,
+                            cash_flow_per_100=outer_ctx.plus(row.total_cash_flow * scale),
+                            period_time=outer_ctx.plus(cum_periods),
+                            time_years=outer_ctx.plus(cum_periods / f_dec),
+                        )
+                    )
+                else:
+                    # Workout date lands on row.unadjusted_end or strictly inside row
+                    if workout_date == row.unadjusted_end:
+                        stub_coupon = row.coupon_amount * scale
+                        frac_to_workout = Decimal("1")
+                    else:
+                        stub_yf = year_fraction(
+                            row.accrual_start,
+                            workout_date,
+                            bond.day_count,
+                            frequency=bond.coupon_frequency,
+                            termination_date=workout_date,
+                            quasi_periods=(
+                                row.quasi_periods
+                                if bond.day_count == DayCountConvention.ACT_ACT_ICMA
+                                else None
+                            ),
+                        )
+                        stub_coupon = row.notional_start * row.coupon_rate * stub_yf * scale
+                        frac_to_workout = (
+                            stub_yf / row.year_fraction if row.year_fraction > Decimal("0") else Decimal("0")
+                        )
+
+                    if idx == active_idx:
+                        if settle == row.accrual_start:
+                            frac_settled = Decimal("0")
+                        else:
+                            acc_yf = year_fraction(
+                                row.accrual_start,
+                                settle,
+                                bond.day_count,
+                                frequency=bond.coupon_frequency,
+                                termination_date=bond.maturity_date,
+                                quasi_periods=(
+                                    row.quasi_periods
+                                    if bond.day_count == DayCountConvention.ACT_ACT_ICMA
+                                    else None
+                                ),
+                            )
+                            frac_settled = (
+                                acc_yf / row.year_fraction if row.year_fraction > Decimal("0") else Decimal("0")
+                            )
+                        cum_periods += period_len * max(frac_to_workout - frac_settled, Decimal("0"))
+                    else:
+                        cum_periods += period_len * frac_to_workout
+
+                    redemption_100 = row.notional_start * (workout_clean_price / Decimal("100")) * scale
+                    cf_final = stub_coupon + redemption_100
+                    flows.append(
+                        PreparedCashFlow(
+                            payment_date=calendar.adjust(workout_date, bond.business_day_convention),
+                            cash_flow_per_100=outer_ctx.plus(cf_final),
+                            period_time=outer_ctx.plus(cum_periods),
+                            time_years=outer_ctx.plus(cum_periods / f_dec),
+                        )
+                    )
+                    break
+
+    return ValuationContext(
+        bond=bond,
+        schedule=sched,
+        settlement_date=settle,
+        accrued_per_100=vctx.accrued_per_100,
+        future_flows=tuple(flows),
+        compounding_freq=comp_freq,
+        is_at_maturity=False,
+        at_maturity_redemption_per_100=Decimal("0"),
+    )
+
+
+def solve_call_put_worst(
+    bond: BondTermSheet,
+    calendar: HolidayCalendar,
+    valuation_date: date,
+    target_price: Decimal,
+    *,
+    price_type: Literal["clean", "dirty"] = "clean",
+    compounding: CompoundingConvention = CompoundingConvention.STREET,
+    tol: Decimal = Decimal("1e-12"),
+    max_iter: int = 120,
+    settlement_date: date | None = None,
+    schedule: BondSchedule | None = None,
+) -> OptionAnalysisResult:
+    """Compute YTM, YTC across call schedule, YTP across put schedule, and Yield-to-Worst."""
+    vctx = build_valuation_context(
+        bond,
+        calendar,
+        valuation_date,
+        settlement_date=settlement_date,
+        schedule=schedule,
+    )
+    ytm_res = solve_yield_from_context(
+        vctx,
+        target_price,
+        price_type=price_type,
+        compounding=compounding,
+        tol=tol,
+        max_iter=max_iter,
+    )
+    ytm = ytm_res.yield_rate
+
+    call_results: list[WorkoutYield] = []
+    for opt in bond.call_schedule:
+        if opt.date < vctx.settlement_date:
+            continue
+        if opt.date == vctx.settlement_date:
+            call_results.append(
+                WorkoutYield(
+                    option_type="call",
+                    exercise_date=opt.date,
+                    exercise_price=opt.price,
+                    yield_rate=None,
+                    iterations=0,
+                    status="at_settlement",
+                )
+            )
+            continue
+        wctx = build_workout_context(vctx, calendar, opt.date, opt.price)
+        wres = solve_yield_from_context(
+            wctx,
+            target_price,
+            price_type=price_type,
+            compounding=compounding,
+            tol=tol,
+            max_iter=max_iter,
+        )
+        call_results.append(
+            WorkoutYield(
+                option_type="call",
+                exercise_date=opt.date,
+                exercise_price=opt.price,
+                yield_rate=wres.yield_rate,
+                iterations=wres.iterations,
+                status="solved",
+            )
+        )
+
+    put_results: list[WorkoutYield] = []
+    for opt in bond.put_schedule:
+        if opt.date < vctx.settlement_date:
+            continue
+        if opt.date == vctx.settlement_date:
+            put_results.append(
+                WorkoutYield(
+                    option_type="put",
+                    exercise_date=opt.date,
+                    exercise_price=opt.price,
+                    yield_rate=None,
+                    iterations=0,
+                    status="at_settlement",
+                )
+            )
+            continue
+        wctx = build_workout_context(vctx, calendar, opt.date, opt.price)
+        wres = solve_yield_from_context(
+            wctx,
+            target_price,
+            price_type=price_type,
+            compounding=compounding,
+            tol=tol,
+            max_iter=max_iter,
+        )
+        put_results.append(
+            WorkoutYield(
+                option_type="put",
+                exercise_date=opt.date,
+                exercise_price=opt.price,
+                yield_rate=wres.yield_rate,
+                iterations=wres.iterations,
+                status="solved",
+            )
+        )
+
+    valid_calls = [c for c in call_results if c.yield_rate is not None]
+    valid_puts = [p for p in put_results if p.yield_rate is not None]
+
+    ytc = min((c.yield_rate for c in valid_calls), default=None)  # type: ignore[type-var]
+    ytp = max((p.yield_rate for p in valid_puts), default=None)  # type: ignore[type-var]
+
+    # Yield-to-worst is minimum over YTM and callable workout yields
+    worst_y = ytm
+    worst_d = bond.maturity_date
+    for c in valid_calls:
+        assert c.yield_rate is not None
+        if c.yield_rate < worst_y:
+            worst_y = c.yield_rate
+            worst_d = c.exercise_date
+
+    return OptionAnalysisResult(
+        isin=bond.isin,
+        settlement_date=vctx.settlement_date,
+        yield_to_maturity=ytm,
+        yield_to_call=ytc,
+        yield_to_put=ytp,
+        yield_to_worst=worst_y,
+        worst_date=worst_d,
+        call_yields=tuple(call_results),
+        put_yields=tuple(put_results),
     )
