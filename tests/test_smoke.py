@@ -19,10 +19,19 @@ def test_cli_sample_stub() -> None:
     assert main(["--sample"]) == 0
 
 
-def test_benchmark_stub() -> None:
-    from yubi_bonds.benchmark import main
+def test_benchmark_smoke() -> None:
+    from yubi_bonds.benchmark import run_benchmark
 
-    assert main() == 0
+    res = run_benchmark(
+        n_bonds=200,
+        unique_templates=50,
+        n_ref_bonds=50,
+        n_ref_solver=10,
+        n_latency_samples=20,
+        repeats=2,
+    )
+    assert res["baseline_assumptions"]["portfolio_size"] == 200
+    assert res["throughput_bonds_per_sec"]["pricing_speedup_x"]["mean"] > 10.0
 
 
 def test_subprocess_cli_smoke() -> None:
