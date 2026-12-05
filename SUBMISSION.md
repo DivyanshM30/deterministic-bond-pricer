@@ -2,8 +2,10 @@
 
 **Candidate Name:** Divyansh Mishra
 **Institution & Roll Identifier:** Vellore Institute of Technology (VIT) | 23BCE5071
-**GitHub Repository Link:** https://github.com/DivyanshM30/deterministic-bond-pricer
-**Target Commit Hash:** <SHA_X> (code frozen here; the submitted head commit only adds this hash)
+
+**GitHub Repository Link:** `https://github.com/DivyanshM30/deterministic-bond-pricer`
+
+**Target Commit Hash:** `170dc992c8d19f96b1d7a7d6dd151416ce9f53bc` 
 
 ## 1. Problem Definition
 Institutional fixed-income desks need a deterministic, high-throughput bond pricing engine handling heterogeneous term sheets, ISDA day-count rules, holiday schedules, yield curves, embedded options, and demand elasticity without drifting from exact arithmetic.
