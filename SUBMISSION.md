@@ -1,46 +1,50 @@
-# Yubi Engineering Campus Challenge — Problem 1: Deterministic Bond Pricing Engine
+# Submission Header: Problem 1 – High-Precision Bond Pricing Engine
 
-- **Candidate Name:** Divyansh Mishra
-- **Institution & Roll:** Vellore Institute of Technology (VIT) | 23BCE5071
-- **GitHub Link:** `<REPO_URL_PLACEHOLDER>`
-- **Target Commit Hash:** `<COMMIT_SHA_PLACEHOLDER>`
+**Candidate Name:** Divyansh Mishra
+**Institution & Roll Identifier:** Vellore Institute of Technology (VIT) | 23BCE5071
+**GitHub Repository Link:** https://github.com/DivyanshM30/deterministic-bond-pricer
+**Target Commit Hash:** <SHA_X> (code frozen here; the submitted head commit only adds this hash)
 
 ## 1. Problem Definition
 Institutional fixed-income desks need a deterministic, high-throughput bond pricing engine handling heterogeneous term sheets, ISDA day-count rules, holiday schedules, yield curves, embedded options, and demand elasticity without drifting from exact arithmetic.
 
-## 2. Solution Approach
-Users ingest validated JSON portfolios (`BondTermSheet`, calendars, curves), compile schedules once, and route valuation through either an exact `decimal.Decimal` oracle (`pricing_ref.py`) or a vectorised `numpy` fast path (`pricing_fast.py`).
-- **Dual-Engine Design:** `Decimal` serves as the zero-drift accounting oracle; `float64` NumPy vectorises batch discounting and root-finding, trading ~`1e-10` numerical slack for >2,500x throughput.
-- **Amortisation & YTW:** Coupons accrue on remaining notional; `redemption_price` scales final balance. `YTW = min(YTM, min(YTCs))`, with `YTP` reported separately.
-- **Elasticity Separation:** Analytic price-yield elasticity ($\varepsilon_{P,y} = -D_{\text{Mod}} \cdot y$) and RFQ demand models (`log-log`, `linear`, `arc`) sit outside the core pricer so valuation never depends on demand data.
+## 2. Solution Approach with usecase
+**Use case:** a desk prices a 100k-bond book overnight and needs auditable, repeatable numbers.
+1. Supply a JSON portfolio (term sheets, calendars, curves); invalid bonds are rejected with per-bond reasons.
+2. Schedules are compiled once (day counts, business-day rules, stubs, EOM).
+3. Choose `--mode fast` (NumPy) or `--mode ref` (Decimal oracle) to get price, accrued, yield, duration, convexity, DV01, spreads, YTC/YTP/YTW.
+4. Output is canonical sorted-key JSON/CSV, byte-identical across runs.
+5. Optionally run elasticity analysis on RFQ data, separate from pricing.
+
+**Trade-offs:** `Decimal` is exact but ~3,300x slower, so it is the oracle while `float64` NumPy serves production, with parity below `1e-9`. Coupons accrue on remaining notional; `YTW = min(YTM, YTCs)`, puts reported separately. Elasticity (price-yield $-D_{Mod}\cdot y$; log-log, linear, arc demand fits) stays outside the pricer, so valuation never depends on demand data.
 
 ## 3. User Interface Design
-- **CLI (`yubi_bonds.cli`):** Supports `--sample` and `--input <file> --mode [ref|fast] --format [json|csv] --schedule --output <file>`. Emits sorted-key canonical JSON or fixed-column CSV; invalid bonds inside mixed batches report structured per-bond errors without halting valid items.
-- **Python API (`yubi_bonds`):** Pure functions and immutable dataclasses/Pydantic models (`BondTermSheet`, `PreparedBatch`, `DiscountCurve`, `price_portfolio`).
+- **CLI:** `--sample`, or `--input <file> --mode [ref|fast] --format [json|csv] --schedule --output <file>`. In mixed batches, invalid bonds return structured errors while valid ones are still priced.
+- **Python API:** pure functions, immutable models (`BondTermSheet`, `PreparedBatch`, `DiscountCurve`, `price_portfolio`).
 
 ## 4. System Architecture & Technical Approach
-- **Schedules & Day Counts:** Backward/forward schedule generation with `short/long first/last` stubs, EOM preservation, and all 7 ISDA/ICMA conventions (`30/360 US`, `30E/360`, `30E/360 ISDA`, `Act/360`, `Act/365F`, `Act/Act ISDA`, `Act/Act ICMA` with quasi-periods).
-- **Pricing & Solvers:** Dirty price $P = \sum_k CF_k \cdot DF_k$ across `street`, `annual`, and `continuous` compounding. Yield, Z-spread, and option workout solvers use safeguarded Newton-Raphson (`rtsafe` with analytic $dP/dy$ and bisection fallback, tolerance `1e-12`, hard cap 120 iterations), raising `SolverError` rather than `NaN`.
-- **Curves & Spreads:** Sequential par-yield bootstrapping solved against log-linear discount-factor interpolation ($\ln DF(t)$ linear in $t$). G-spread compares bond YTM against interpolated or zero-derived par yields matching compounding.
-- **Fast Path Data Structure:** Heterogeneous schedules compile into CSR-style flat contiguous arrays (`flow_cf`, `flow_p`, `flow_t`, `offsets`) with `np.add.reduceat`, avoiding padded-matrix memory waste (`83.6 MB` for 100k bonds / 2.98M cash flows).
+- **Schedules & Day Counts:** backward generation with short/long first/last stubs and EOM preservation; all 7 conventions (30/360 US, 30E/360, 30E/360 ISDA, Act/360, Act/365F, Act/Act ISDA, Act/Act ICMA).
+- **Pricing & Solvers:** dirty price $P = \sum_k CF_k \cdot DF_k$ under street, annual, and continuous compounding. Yield, Z-spread, and workout solvers use safeguarded Newton (`rtsafe`: analytic $dP/dy$, bisection fallback, tolerance `1e-12`, cap 120 iterations) and raise `SolverError`, never `NaN`.
+- **Curves:** sequential par-yield bootstrapping with log-linear discount-factor interpolation; G-spread uses par yields with matching compounding.
+- **Fast Path:** schedules compile into CSR-style flat arrays (`flow_cf`, `flow_p`, `flow_t`, `offsets`) summed via `np.add.reduceat`, avoiding padded-matrix waste.
 
 ## 5. Invariants, Concurrency & Edge Conditions
-Automated `pytest` + `hypothesis` suites verify 13 invariants: Decimal-vs-NumPy parity (`< 1e-9` across 10,000 random bonds), yield round-trip, strict monotonicity, par identity (`clean == 100`), zero-coupon closed form, accrued bounds/continuity, cash-flow sum identity, ICMA additivity, schedule monotonicity, cross-process SHA-256 determinism, finite-difference duration/convexity parity, curve instrument repricing, and synthetic OLS elasticity recovery. Edge tests cover settlement on issue/coupon/maturity/post-maturity, `-10%` to `+100%` yields, 50y monthly bonds, Feb-29 holiday maturities, double stubs, tiny residual amortisation, and call-equals-settlement. All structures are immutable and stateless, making concurrent read-only scaling safe.
+`pytest` + `hypothesis` verify 13 invariants: Decimal-vs-NumPy parity (`< 1e-9`, 10,000 random bonds), yield round-trip, strict price monotonicity, par identity, zero-coupon closed form, accrued bounds, cash-flow sums, ICMA additivity, schedule monotonicity, cross-process SHA-256 determinism, finite-difference duration/convexity, curve repricing, and elasticity recovery. Edge tests: settlement on issue/coupon/maturity/after maturity, yields from `-10%` to `+100%`, 50y monthly bonds, Feb-29 holiday maturities, double stubs, tiny residual amortisation, call-equals-settlement. Structures are immutable and stateless, designed for safe concurrent reads.
 
 ## 6. Empirical Benchmarks
-Measured on Windows (`Python 3.11.9`, `numpy 1.26.4`, 16-core `Intel64 Family 6 Model 154`) over 5 repeats (`seed=42`, 100,000 bonds from 2,000 diverse schedule templates, 2,983,050 cash flows, schedules precompiled outside pricing loop; Docker `python:3.12.7-slim-bookworm` container numbers to be verified via `make run` in Codespaces):
-- **Fast Path Throughput:** `318,377 ± 59,991` bonds/s (price + risk); `27,879 ± 1,044` bonds/s (batch yield solver, mean `5.67` iters, max `12`).
-- **Decimal Reference Throughput:** `125.5 ± 13.2` bonds/s (pricing, `N=250` slice); `8.81 ± 0.40` bonds/s (yield solver, `N=25` slice, mean `5.32` iters, max `7`).
-- **Speedup:** `2,521x ± 245x` pricing speedup.
-- **Single-Bond Latency (µs):** Fast `p50=126.0`, `p95=179.0`, `p99=276.0`; Reference `p50=4,876`, `p95=25,816`, `p99=57,063`.
-- **Memory:** `83.57 MB` contiguous arrays (`112.68 MB` peak traced allocation).
+GitHub Codespace, 2 vCPU AMD EPYC 7763, Docker `python:3.12.7-slim-bookworm` (`--network=none`), Python 3.12.7, numpy 1.26.4. Five repeats, `seed=42`, 100,000 bonds from 2,000 schedule templates (2,983,050 cash flows); schedules precompiled outside the timed loop. Figures are mean ± std from one `make run` (three runs ranged 833k–960k bonds/s).
+- **End to end:** `make run` took 82.0 s from a cold Docker cache (50.7–58.6 s warm) against the 180 s limit.
+- **Fast path:** 910,566 ± 28,716 bonds/s (price + risk); 63,996 ± 3,183 bonds/s (yield solver, mean 5.67 iterations, max 12).
+- **Decimal reference:** 275.6 ± 13.5 bonds/s (pricing, N=250 slice); 19.2 ± 0.4 bonds/s (yield solver, N=25 slice). Speedup: 3,313x ± 247x.
+- **Single-bond latency (µs):** fast p50=68.0, p95=90.7, p99=115.0; reference p50=2,212, p95=12,060, p99=25,365.
+- **Memory:** 83.6 MB contiguous arrays (112.7 MB peak traced).
 
 ## 7. Trade-Off Analysis & Scalability Limits
-At 10x scale (1M bonds, ~30M flows), contiguous arrays reach `~836 MB`, `PreparedBatch` compilation (~29s single-threaded) dominates latency, and `np.add.reduceat` runs single-threaded per process. Remediation: (1) shard portfolios across worker processes (`multiprocessing`) keyed by template/currency, (2) parallelize schedule compilation in Rust/Cython or `ProcessPoolExecutor`, and (3) stream CSV/Arrow partitions to bound peak RSS.
+**Trade-offs:** float64 speed vs Decimal exactness; CSR saves memory over padded matrices but adds a one-off compile cost; precompiled schedules trade memory for latency. **At 10x (1M bonds, ~30M flows)**, projected by linear extrapolation: arrays reach ~836 MB and single-threaded setup (~29 s context generation plus ~24 s compilation) dominates; `reduceat` is single-threaded. Remediation: shard by template/currency across worker processes, parallelise compilation (`ProcessPoolExecutor`, Cython, or Rust), and stream Arrow/CSV partitions to cap memory.
 
 ## 8. AI Assistance Audit Log
-Real defects caught and resolved via automated testing during development:
-1. **Decimal Context Drift:** Returning 34-digit `Decimal` values from `localcontext(prec=34)` caused 1-ULP (`1e-28`) mismatches against 28-digit caller sums; fixed by coercing outputs via caller context (`outer_ctx.plus`).
-2. **Tracing & Uncached Compilation:** `tracemalloc` over timed loops and uncached context conversion inflated batch setup to 59.4s; fixed by memoizing per-context arrays and stopping `tracemalloc` pre-benchmark (`2.88s` compile).
-3. **One-Sided Bracket Bisection:** Checking `(hi - lo)` shrinkage stalled Newton convergence on convex curves (`14.2` avg iters); switched to `rtsafe` step shrinkage (`5.67` avg iters).
-4. **1-Day Weekend Stub Collision:** Hypothesis exposed `[Fri, Sat]` back stubs under `PRECEDING` colliding on identical payment dates; retained strict `ScheduleError` guard and filtered degenerate pairs in property generators.
+**Tools:** Gemini 4 Hydrogen (code generation); Claude for brief drafting and review. I reviewed and ran all output.
+Defects found by tests:
+1. **Decimal context drift:** returning 34-digit values from `localcontext(prec=34)` caused 1-ULP (`1e-28`) mismatches against 28-digit caller sums; fixed by coercing outputs with the caller's context (`outer_ctx.plus`).
+2. **Benchmark harness:** `tracemalloc` over timed loops and uncached context conversion inflated batch setup to 59.4s; fixed by memoising per-context arrays and stopping tracing before timing (2.88s).
+3. **Solver stall:** a bracket-width convergence check stalled Newton on convex curves (14.2 avg iterations); switching to `rtsafe` step-size checks gave 5.67.
